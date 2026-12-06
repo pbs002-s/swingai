@@ -238,7 +238,7 @@ async def test_day_report_and_csv(manager, supervisor, perf_data):
 
     assert (await supervisor.get(f"/reports/day?date={day}&line_id={perf_data['line']}")).status_code == 403
     assert (await manager.get(f"/reports/day?date={day}&line_id=999999")).status_code == 404
-    assert (await manager.get(f"/reports/day?date=not-a-date&line_id={perf_data["line"]}")).status_code == 400
+    assert (await manager.get(f"/reports/day?date=not-a-date&line_id={perf_data['line']}")).status_code == 400
 
 
 def test_csv_cells_cannot_run_formulas():
@@ -246,3 +246,40 @@ def test_csv_cells_cannot_run_formulas():
 
     assert csv_cell("=HYPERLINK(1)") == "'=HYPERLINK(1)" and csv_cell("@x") == "'@x" and csv_cell(5) == 5
     assert to_csv(["a"], [["+1+1"]]).startswith("﻿") and "'+1+1" in to_csv(["a"], [["+1+1"]])
+
+
+async def _stored_days() -> int:
+    from sqlalchemy import func
+
+    from app.core.db import SessionLocal
+    from app.models import PerformanceDayRollup
+
+    async with SessionLocal() as db:
+        return (await db.execute(select(func.count()).select_from(PerformanceDayRollup))).scalar_one()
+
+
+async def test_stored_days_give_the_same_ranking_and_late_events_drop_them(admin, perf_data, monkeypatch):
+    from sqlalchemy import delete
+
+    from app.core.db import SessionLocal
+    from app.models import PerformanceDayRollup
+
+    async with SessionLocal() as db:
+        await db.execute(delete(PerformanceDayRollup))
+        await db.commit()
+    url = f"/performance?days=7&group={perf_data['op']}"
+
+    first = (await admin.get(url)).json()["data"]["rows"]  # computes yesterday and stores it
+    assert await _stored_days() >= 1
+    second = (await admin.get(url)).json()["data"]["rows"]  # reads the stored day
+    monkeypatch.setattr(performance, "ROLLUP_AGE", timedelta(days=3650))  # nothing qualifies: all live
+    live = (await admin.get(url)).json()["data"]["rows"]
+    assert first == second == live and len(first) == len(PLAN)
+    monkeypatch.undo()
+
+    before = await _stored_days()
+    async with SessionLocal() as db:  # an event arriving late for yesterday must drop it (and the days after it)
+        await performance.invalidate_rollups(db, utcnow() - timedelta(days=1))
+        await db.commit()
+    assert 0 <= await _stored_days() < before
+    assert (await admin.get(url)).json()["data"]["rows"] == first

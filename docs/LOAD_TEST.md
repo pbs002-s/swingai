@@ -30,6 +30,10 @@ cd apps/api && uv run python tools/loadtest.py --device-token <token> --email <a
 2. **The performance ranking will not meet its target at real volume.** It reads raw events for the whole period and works out every worker's time states each time it is asked, so its cost grows with the number of events in the window. 139,000 events already cost 0.9 s. A real install (about 170,000 events a day) over a 7-day window would hold about 1.2 million events; this is an estimate from the measured trend, not a measurement. The fix is the hourly or daily rollup table the task list calls T-4, which does not exist yet: compute each shift day once, store it, and have the ranking read the stored days. Until then, keep the ranking period short on big installs.
 3. **A bad request limit can look like an outage.** The first run was rejected 99.5% of the time because of the default limit of 120 requests a minute per device. That limit protects the server and is now the setting `SS_INGEST_RATE_PER_MINUTE`.
 
+## After T-4 (2026-12-06)
+
+Same dev database (147,821 events, 144 workers), `/performance` logic over a 30-day window, median of 5 calls: **2,286 ms computed live → 73 ms with stored days.** The stored version is checked against the live one in `tests/test_performance.py` (identical rows). This is a function-level measurement on a laptop, not an HTTP p95 on a server.
+
 ## To do before claiming H-2 is done
 
 - Re-run on a Linux server with realistic hardware and 500 stations.

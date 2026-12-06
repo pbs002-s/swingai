@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, Date, DateTime, Float, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
@@ -65,3 +65,14 @@ class NeedleEvent(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     worker_id: Mapped[int | None] = mapped_column(ForeignKey("workers.id"))
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | confirmed | rejected
+
+
+class PerformanceDayRollup(Base):
+    """One finished shift day of worker/machine state minutes, stored so the ranking does not re-read raw events (T-4)."""
+
+    __tablename__ = "performance_day_rollups"
+    day: Mapped[int] = mapped_column(Integer, primary_key=True)  # date.toordinal() in the factory time zone
+    down_after_min: Mapped[float] = mapped_column(Float, primary_key=True)  # the thresholds version it was computed with
+    windows_key: Mapped[str] = mapped_column(String(40))
+    rows: Mapped[list] = mapped_column(JSON)  # [worker_id, day, event_type, state, rejected, minutes]
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

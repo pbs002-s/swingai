@@ -18,6 +18,7 @@ from app.core.errors import ok
 from app.core.security import current_device
 from app.models import Device, Event, MachineAssignment, Station, StationLive, WorkerAssignment
 from app.models.events import ALWAYS_REVIEW, EVENT_STATES
+from app.modules.performance import invalidate_rollups
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 REVIEW_THRESHOLD = Decimal("0.75")
@@ -192,6 +193,13 @@ async def ingest_batch(db: AsyncSession, events: list[EventIn], source: str, dev
             published.append(("review_added", {"event_id": event_id, "station_id": station.id, "line_id": station.line_id}))
     if device is not None:
         device.last_seen_at = utcnow()
+    accepted = [
+        e.start_time
+        for e, r in zip(sorted(events, key=lambda x: x.start_time), results, strict=True)
+        if r["status"] == "accepted"
+    ]
+    if accepted:
+        await invalidate_rollups(db, min(accepted))
     await db.commit()
     for kind, data in published:  # only after the commit, so listeners never see rolled-back data
         bus.publish(kind, data)
