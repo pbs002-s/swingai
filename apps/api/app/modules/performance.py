@@ -23,7 +23,7 @@ quality = first pass %, time = productive %. Total = Σ score × weight / 100.
 
 import hashlib
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -301,8 +301,22 @@ async def _run_segments(
     return [(w, d, et, st, bool(rej), float(m or 0)) for w, d, et, st, rej, m in rows if w is not None]
 
 
+async def _version_id(db: AsyncSession, factory_id: int, kind: str, at: datetime) -> int | None:
+    """Id of the `kind` policy version in force at `at` (None: the built-in default applied)."""
+    q = (
+        select(PolicyVersion.id)
+        .join(Policy, Policy.id == PolicyVersion.policy_id)
+        .where(Policy.factory_id == factory_id, Policy.kind == kind, PolicyVersion.effective_from <= at)
+        .where((PolicyVersion.effective_to.is_(None)) | (PolicyVersion.effective_to > at))
+        .order_by(PolicyVersion.effective_from.desc(), PolicyVersion.id.desc())
+        .limit(1)
+    )
+    return (await db.execute(q)).scalar_one_or_none()
+
+
 async def _segment_rows(
     db: AsyncSession,
+    factory_id: int,
     versions: ShiftVersions,
     tz_name: str,
     windows: list[tuple[datetime, datetime]],
@@ -335,14 +349,24 @@ async def _segment_rows(
         key, row = _window_key(days[d]), have.get(d)
         if row is None or row.windows_key != key:
             rows = await _run_segments(db, days[d], tz, None, down_min)
+            noon = datetime.combine(date.fromordinal(d), time(12), tz)
+            versions_used = {  # derived rows record the policy versions they came from
+                "thresholds_version_id": await _version_id(db, factory_id, "thresholds", now),
+                "shift_version_id": await _version_id(db, factory_id, "shift", noon),
+            }
             async with SessionLocal() as own:  # its own session: a read request must not commit the caller's work
                 stmt = pg_insert(PerformanceDayRollup).values(
-                    day=d, down_after_min=down_min, windows_key=key, rows=[list(r) for r in rows], computed_at=now
+                    day=d,
+                    down_after_min=down_min,
+                    windows_key=key,
+                    rows=[list(r) for r in rows],
+                    computed_at=now,
+                    **versions_used,
                 )
                 await own.execute(
                     stmt.on_conflict_do_update(
                         index_elements=["day", "down_after_min"],
-                        set_={"windows_key": key, "rows": stmt.excluded.rows, "computed_at": now},
+                        set_={"windows_key": key, "rows": stmt.excluded.rows, "computed_at": now, **versions_used},
                     )
                 )
                 await own.commit()
@@ -459,7 +483,8 @@ async def compute(
     if ids and windows:
         for wid, d in (await db.execute(_DAYS, params)).all():
             attended_days[wid].add(d)
-        rows_ = await _segment_rows(db, versions, factory.timezone, windows, ids, since, until, float(th["down_after_min"]))
+        down = float(th["down_after_min"])
+        rows_ = await _segment_rows(db, factory.id, versions, factory.timezone, windows, ids, since, until, down)
         for wid, d, etype, state, rejected, minutes in rows_:
             if d not in attended_days[wid]:
                 continue  # only shift days the worker attended count towards scheduled/known minutes

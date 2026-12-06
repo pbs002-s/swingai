@@ -74,5 +74,7 @@ class PerformanceDayRollup(Base):
     day: Mapped[int] = mapped_column(Integer, primary_key=True)  # date.toordinal() in the factory time zone
     down_after_min: Mapped[float] = mapped_column(Float, primary_key=True)  # the thresholds version it was computed with
     windows_key: Mapped[str] = mapped_column(String(40))
+    thresholds_version_id: Mapped[int | None] = mapped_column(ForeignKey("policy_versions.id"))  # null: built-in default
+    shift_version_id: Mapped[int | None] = mapped_column(ForeignKey("policy_versions.id"))  # in force at noon that day
     rows: Mapped[list] = mapped_column(JSON)  # [worker_id, day, event_type, state, rejected, minutes]
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

@@ -26,8 +26,10 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  output: "standalone",
-  outputFileTracingRoot: process.env.NEXT_TRACING_ROOT ?? path.resolve(__dirname, "../.."),
+  // "standalone" is for the Docker image. Vercel builds its own way, so leave both off there.
+  ...(process.env.VERCEL
+    ? {}
+    : { output: "standalone" as const, outputFileTracingRoot: process.env.NEXT_TRACING_ROOT ?? path.resolve(__dirname, "../..") }),
   poweredByHeader: false,
   compress: false, // the reverse proxy compresses; compressing here buffers the live event stream
   async rewrites() {

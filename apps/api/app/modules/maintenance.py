@@ -18,7 +18,7 @@ from app.core.audit import audit
 from app.core.db import SessionLocal, get_session, utcnow
 from app.core.errors import ok
 from app.core.security import client_ip, require_roles
-from app.models import Alert, AuditLog, Event, EventReview, Factory, NeedleEvent, User
+from app.models import Alert, AuditLog, Event, EventReview, Factory, NeedleEvent, PerformanceDayRollup, User
 from app.modules.policies import DEFAULTS
 from app.modules.shift import policy_body
 
@@ -53,15 +53,19 @@ async def purge_expired(
         await db.execute(delete(Event).where(Event.id.in_(ids)))
         await db.commit()
         events += len(ids)
+    # stored ranking days hold per-worker minutes taken from those events, so they expire with them
+    old_days = await db.execute(delete(PerformanceDayRollup).where(PerformanceDayRollup.day <= events_cutoff.date().toordinal()))
+    rollup_days = old_days.rowcount or 0
     old_audit = await db.execute(delete(AuditLog).where(AuditLog.at < audit_cutoff))
     audit_rows = old_audit.rowcount or 0
     result = {
         "events": events,
         "audit_logs": audit_rows,
+        "rollup_days": rollup_days,
         "events_before": events_cutoff.isoformat(),
         "audit_before": audit_cutoff.isoformat(),
     }
-    if events or audit_rows:  # a purge that removed nothing is not news
+    if events or audit_rows or rollup_days:  # a purge that removed nothing is not news
         audit(db, actor_user_id, "retention.purge", "retention", None, result, ip)
         log.info("retention purge: %s events, %s audit rows", events, audit_rows)
     await db.commit()

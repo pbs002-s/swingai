@@ -6,7 +6,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 
 from app.core.db import utcnow
-from app.models import Alert, AuditLog, Event, EventReview, Station, User
+from app.models import Alert, AuditLog, Event, EventReview, PerformanceDayRollup, Station, User
 from app.modules.maintenance import purge_expired
 
 
@@ -40,12 +40,21 @@ async def test_purge_removes_only_expired_rows_and_unlinks_references(admin, db)
         detail="x",
     )
     db.add(alert)
+    ancient, recent = (utcnow() - timedelta(days=4000)).date().toordinal(), (utcnow() - timedelta(days=2)).date().toordinal()
+    db.add_all(  # stored ranking days: per-worker minutes expire with the events they came from
+        [
+            PerformanceDayRollup(day=d, down_after_min=77.0, windows_key="k", rows=[], computed_at=utcnow())
+            for d in (ancient, recent)
+        ]
+    )
     db.add(AuditLog(actor_user_id=user, action="ancient.thing", entity="x", at=utcnow() - timedelta(days=4000)))
     await db.commit()
     old_id, fresh_id, alert_id = old.id, fresh.id, alert.id
 
     result = await purge_expired(db)
-    assert result["events"] >= 1 and result["audit_logs"] >= 1
+    assert result["events"] >= 1 and result["audit_logs"] >= 1 and result["rollup_days"] >= 1
+    left = set((await db.execute(select(PerformanceDayRollup.day).where(PerformanceDayRollup.down_after_min == 77.0))).scalars())
+    assert left == {recent}
 
     assert await db.get(Event, old_id) is None
     assert await db.get(Event, fresh_id) is not None  # inside the retention period
