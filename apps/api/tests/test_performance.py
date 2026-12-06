@@ -205,3 +205,81 @@ async def test_roles_and_line_scope(supervisor, manager, perf_data):
     assert _rows(await scoped.get(f"/performance?group={perf_data['op']}")) == {}
     assert (await scoped.get(f"/performance?line_id={perf_data['line']}")).status_code == 403
     await scoped.aclose()
+
+
+def test_each_day_uses_the_shift_version_in_force_that_day():
+    from datetime import UTC
+
+    from app.modules.performance import _shift_at
+
+    day = {"start": "08:00", "end": "17:00"}
+    night = {"start": "21:00", "end": "06:00", "crosses_midnight": True}
+    d = lambda n: datetime(2026, 11, n, tzinfo=UTC)  # noqa: E731
+    versions = [(d(1), d(10), day), (d(10), None, night)]
+    assert _shift_at(versions, d(5))["start"] == "08:00"  # history keeps its own schedule
+    assert _shift_at(versions, d(12))["start"] == "21:00"
+    assert _shift_at(versions, datetime(2026, 10, 1, tzinfo=UTC))["start"] == "08:00"  # before any version
+    assert _shift_at([], d(5))["start"]  # no policy at all: the default shift
+
+
+async def test_day_report_and_csv(manager, supervisor, perf_data):
+    day = (utcnow().astimezone(TZ).date() - timedelta(days=1)).isoformat()
+    r = await manager.get(f"/reports/day?date={day}&line_id={perf_data['line']}")
+    assert r.status_code == 200, r.text
+    d = r.json()["data"]
+    assert [w["worker"]["name"] for w in d["workers"]] == sorted(PLAN)  # a report lists people alphabetically, never ranked
+    assert d["totals"]["accepted"] == sum(v[0] for v in PLAN.values()) and d["partial"] is False
+    assert all(not k.endswith("rank") for k in d["workers"][0])
+
+    csv_resp = await manager.get(f"/reports/day.csv?date={day}&line_id={perf_data['line']}")
+    assert csv_resp.status_code == 200 and csv_resp.headers["content-type"].startswith("text/csv")
+    assert "attachment" in csv_resp.headers["content-disposition"] and "Ayesha P." in csv_resp.text
+    assert (await manager.get(f"/reports/day.csv?date={day}&line_id={perf_data['line']}&section=downtime")).status_code == 200
+
+    assert (await supervisor.get(f"/reports/day?date={day}&line_id={perf_data['line']}")).status_code == 403
+    assert (await manager.get(f"/reports/day?date={day}&line_id=999999")).status_code == 404
+    assert (await manager.get(f"/reports/day?date=not-a-date&line_id={perf_data['line']}")).status_code == 400
+
+
+def test_csv_cells_cannot_run_formulas():
+    from app.modules.reports import csv_cell, to_csv
+
+    assert csv_cell("=HYPERLINK(1)") == "'=HYPERLINK(1)" and csv_cell("@x") == "'@x" and csv_cell(5) == 5
+    assert to_csv(["a"], [["+1+1"]]).startswith("﻿") and "'+1+1" in to_csv(["a"], [["+1+1"]])
+
+
+async def _stored_days() -> int:
+    from sqlalchemy import func
+
+    from app.core.db import SessionLocal
+    from app.models import PerformanceDayRollup
+
+    async with SessionLocal() as db:
+        return (await db.execute(select(func.count()).select_from(PerformanceDayRollup))).scalar_one()
+
+
+async def test_stored_days_give_the_same_ranking_and_late_events_drop_them(admin, perf_data, monkeypatch):
+    from sqlalchemy import delete
+
+    from app.core.db import SessionLocal
+    from app.models import PerformanceDayRollup
+
+    async with SessionLocal() as db:
+        await db.execute(delete(PerformanceDayRollup))
+        await db.commit()
+    url = f"/performance?days=7&group={perf_data['op']}"
+
+    first = (await admin.get(url)).json()["data"]["rows"]  # computes yesterday and stores it
+    assert await _stored_days() >= 1
+    second = (await admin.get(url)).json()["data"]["rows"]  # reads the stored day
+    monkeypatch.setattr(performance, "ROLLUP_AGE", timedelta(days=3650))  # nothing qualifies: all live
+    live = (await admin.get(url)).json()["data"]["rows"]
+    assert first == second == live and len(first) == len(PLAN)
+    monkeypatch.undo()
+
+    before = await _stored_days()
+    async with SessionLocal() as db:  # an event arriving late for yesterday must drop it (and the days after it)
+        await performance.invalidate_rollups(db, utcnow() - timedelta(days=1))
+        await db.commit()
+    assert 0 <= await _stored_days() < before
+    assert (await admin.get(url)).json()["data"]["rows"] == first

@@ -21,7 +21,14 @@ from app.models.org import (
     Worker,
     WorkerAssignment,
 )
-from app.models.production import NeedleBatch, NeedleEvent, NeedleIssue, NeedleSupplier, ProductionEntry
+from app.models.production import (
+    NeedleBatch,
+    NeedleEvent,
+    NeedleIssue,
+    NeedleSupplier,
+    PerformanceDayRollup,
+    ProductionEntry,
+)
 
 __all__ = [
     "Alert",
@@ -44,6 +51,7 @@ __all__ = [
     "NeedleIssue",
     "NeedleSupplier",
     "Operation",
+    "PerformanceDayRollup",
     "Policy",
     "PolicyVersion",
     "Product",

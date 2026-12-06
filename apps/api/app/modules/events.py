@@ -15,6 +15,7 @@ from app.core.errors import AppError, not_found, ok
 from app.core.security import check_line_scope, client_ip, require_roles
 from app.models import Event, EventReview, Line, Station, User, Worker
 from app.models.events import EVENT_STATES
+from app.modules.performance import invalidate_rollups
 
 router = APIRouter(prefix="/events", tags=["events"])
 REVIEWERS = ("supervisor", "quality", "maintenance", "factory_admin")
@@ -116,6 +117,7 @@ async def review(
     audit(
         db, user.id, f"event.{body.decision}", "event", e.id, {"new_state": body.new_state, "note": body.note}, client_ip(request)
     )
+    await invalidate_rollups(db, e.start_time)
     await db.commit()
     bus.publish("review_done", {"event_id": e.id, "station_id": e.station_id})
     return ok({"id": e.id, "review_status": e.review_status, "reviewed_at": utcnow().isoformat()})

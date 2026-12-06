@@ -21,21 +21,33 @@ Scores: production = percentile rank of efficiency within the comparison group (
 quality = first pass %, time = productive %. Total = Σ score × weight / 100.
 """
 
+import hashlib
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import ARRAY, DateTime, Integer, bindparam, func, select, text
+from sqlalchemy import ARRAY, Boolean, DateTime, Integer, bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import audit
-from app.core.db import get_session, utcnow
+from app.core.db import SessionLocal, get_session, utcnow
 from app.core.errors import AppError, not_found, ok
 from app.core.security import check_line_scope, client_ip, require_roles
-from app.models import Factory, Operation, Policy, PolicyVersion, ProductionEntry, Station, User, Worker
+from app.models import (
+    Factory,
+    Operation,
+    PerformanceDayRollup,
+    Policy,
+    PolicyVersion,
+    ProductionEntry,
+    Station,
+    User,
+    Worker,
+)
 from app.modules.shift import DEFAULT_SHIFT, DEFAULT_THRESHOLDS, ShiftWindow, policy_body, window_for
 
 router = APIRouter(tags=["performance"])
@@ -47,6 +59,7 @@ DEFAULT_RANKING: dict[str, Any] = {
     "period_days": 7,
 }
 TIME_STATES = ("working", "idle", "away", "phone_use", "uncertain")
+ROLLUP_AGE = timedelta(hours=6)  # a shift day is stored once it ended this long ago (T-4); late events invalidate it
 LOOKBACK = timedelta(days=1)  # ponytail: a transition older than this before the period is not seen; widen if shifts idle longer
 
 
@@ -148,12 +161,37 @@ async def set_policy(
 # ---------- period windows ----------
 
 
-def _work_windows(shift_body: dict[str, Any], tz_name: str, since: datetime, until: datetime) -> list[tuple[datetime, datetime]]:
+ShiftVersions = list[tuple[datetime, datetime | None, dict[str, Any]]]
+
+
+async def _shift_versions(db: AsyncSession, factory_id: int) -> ShiftVersions:
+    q = (
+        select(PolicyVersion.effective_from, PolicyVersion.effective_to, PolicyVersion.body)
+        .join(Policy, Policy.id == PolicyVersion.policy_id)
+        .where(Policy.factory_id == factory_id, Policy.kind == "shift")
+        .order_by(PolicyVersion.effective_from)
+    )
+    return [tuple(r) for r in (await db.execute(q)).all()]
+
+
+def _shift_at(versions: ShiftVersions, at: datetime) -> dict[str, Any]:
+    """The shift version in force at `at`: history is judged by the schedule of its own day, not today's."""
+    body = versions[0][2] if versions else {}  # before the first version: the earliest one
+    for start, end, b in versions:
+        if start <= at and (end is None or at < end):
+            return {**DEFAULT_SHIFT, **b}
+        if start <= at:
+            body = b  # gap after a closed version: keep the latest that started
+    return {**DEFAULT_SHIFT, **body}
+
+
+def _work_windows(versions: ShiftVersions, tz_name: str, since: datetime, until: datetime) -> list[tuple[datetime, datetime]]:
     """Scheduled working intervals (breaks removed) of every shift overlapping [since, until], clipped to it."""
     tz, out = ZoneInfo(tz_name), []
     day = since.astimezone(tz).date() - timedelta(days=1)
     while day <= until.astimezone(tz).date():
-        sw: ShiftWindow = window_for(shift_body, tz_name, datetime.combine(day, time(12), tz))
+        noon = datetime.combine(day, time(12), tz)
+        sw: ShiftWindow = window_for(_shift_at(versions, noon), tz_name, noon)
         cursor = sw.start
         for b0, b1 in sorted(sw.breaks) + [(sw.end, sw.end)]:
             a, b = max(cursor, since), min(b0, until)
@@ -185,7 +223,7 @@ ev as (
 select ev.worker_id, w.day, ev.event_type, ev.state, ev.review_status = 'rejected' as rejected,
   sum(extract(epoch from least(ev.end_time, w.we) - greatest(ev.start_time, w.ws))) / 60 as minutes
 from ev join w on ev.start_time < w.we and ev.end_time > w.ws
-where ev.worker_id = any(:workers)
+where (:all_workers or ev.worker_id = any(:workers))
   and (ev.event_type = 'worker_state'
        or (ev.state = 'stopped' and ev.review_status <> 'rejected' and ev.end_time - ev.start_time > :down))
 group by 1, 2, 3, 4, 5
@@ -194,6 +232,7 @@ group by 1, 2, 3, 4, 5
     bindparam("we", type_=ARRAY(DateTime(timezone=True))),
     bindparam("wd", type_=ARRAY(Integer)),
     bindparam("workers", type_=ARRAY(Integer)),
+    bindparam("all_workers", type_=Boolean),
 )
 
 _DAYS = text("""
@@ -206,6 +245,143 @@ where pe.worker_id = any(:workers)
     bindparam("wd", type_=ARRAY(Integer)),
     bindparam("workers", type_=ARRAY(Integer)),
 )
+
+
+# ---------- stored shift days (T-4) ----------
+# The segment query reads every event in the period, so its cost grows with the data. A shift day that ended long
+# ago never changes unless an event is added late or reviewed, so its result is stored once per (day, down threshold)
+# and read back. Days still open, partly outside the period, or with a changed schedule are computed live as before.
+# ponytail: editing a worker assignment back in time does not invalidate stored days; delete the table rows to force it.
+
+
+def _window_key(windows: list[tuple[datetime, datetime]]) -> str:
+    """Identifies the schedule a stored day was computed for, so a changed shift policy makes it stale."""
+    text_ = "|".join(f"{a.isoformat()}~{b.isoformat()}" for a, b in windows)
+    return hashlib.sha1(text_.encode(), usedforsecurity=False).hexdigest()
+
+
+def _runs(days: list[int]) -> list[list[int]]:
+    """Split sorted day numbers into stretches of consecutive days."""
+    out: list[list[int]] = []
+    for d in days:
+        if out and d - out[-1][-1] == 1:
+            out[-1].append(d)
+        else:
+            out.append([d])
+    return out
+
+
+def _by_day(windows: list[tuple[datetime, datetime]], tz: ZoneInfo) -> dict[int, list[tuple[datetime, datetime]]]:
+    out: dict[int, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for a, b in windows:
+        out[a.astimezone(tz).toordinal()].append((a, b))
+    return out
+
+
+async def _run_segments(
+    db: AsyncSession,
+    windows: list[tuple[datetime, datetime]],
+    tz: ZoneInfo,
+    workers: list[int] | None,
+    down_min: float,
+) -> list[tuple[int, int, str, str, bool, float]]:
+    """Time per worker/day/state inside `windows`. Only events between the first window (minus the lookback) and the
+    last window end are read; an event running past that end is cut by the window anyway, so nothing is lost."""
+    params = {
+        "ws": [a for a, _ in windows],
+        "we": [b for _, b in windows],
+        "wd": [a.astimezone(tz).toordinal() for a, _ in windows],
+        "workers": workers or [],
+        "all_workers": workers is None,
+        "now": max(b for _, b in windows),
+        "lookback": min(a for a, _ in windows) - LOOKBACK,
+        "down": timedelta(minutes=down_min),
+    }
+    rows = (await db.execute(_SEGMENTS, params)).all()
+    return [(w, d, et, st, bool(rej), float(m or 0)) for w, d, et, st, rej, m in rows if w is not None]
+
+
+async def _version_id(db: AsyncSession, factory_id: int, kind: str, at: datetime) -> int | None:
+    """Id of the `kind` policy version in force at `at` (None: the built-in default applied)."""
+    q = (
+        select(PolicyVersion.id)
+        .join(Policy, Policy.id == PolicyVersion.policy_id)
+        .where(Policy.factory_id == factory_id, Policy.kind == kind, PolicyVersion.effective_from <= at)
+        .where((PolicyVersion.effective_to.is_(None)) | (PolicyVersion.effective_to > at))
+        .order_by(PolicyVersion.effective_from.desc(), PolicyVersion.id.desc())
+        .limit(1)
+    )
+    return (await db.execute(q)).scalar_one_or_none()
+
+
+async def _segment_rows(
+    db: AsyncSession,
+    factory_id: int,
+    versions: ShiftVersions,
+    tz_name: str,
+    windows: list[tuple[datetime, datetime]],
+    ids: list[int],
+    since: datetime,
+    until: datetime,
+    down_min: float,
+) -> list[tuple[int, int, str, str, bool, float]]:
+    tz, now = ZoneInfo(tz_name), utcnow()
+    full = _by_day(_work_windows(versions, tz_name, since - timedelta(days=3), until + timedelta(days=3)), tz)
+    days = _by_day(windows, tz)
+    stored = {d for d, ws in days.items() if ws == full.get(d) and ws[-1][1] <= now - ROLLUP_AGE}
+    out: list[tuple[int, int, str, str, bool, float]] = []
+    for run in _runs(sorted(d for d in days if d not in stored)):  # one query per stretch of days, not one wide scan
+        out += await _run_segments(db, [w for d in run for w in days[d]], tz, ids, down_min)
+    if not stored:
+        return out
+    have = {
+        r.day: r
+        for r in (
+            await db.execute(
+                select(PerformanceDayRollup).where(
+                    PerformanceDayRollup.day.in_(stored), PerformanceDayRollup.down_after_min == down_min
+                )
+            )
+        ).scalars()
+    }
+    wanted = set(ids)
+    for d in sorted(stored):
+        key, row = _window_key(days[d]), have.get(d)
+        if row is None or row.windows_key != key:
+            rows = await _run_segments(db, days[d], tz, None, down_min)
+            noon = datetime.combine(date.fromordinal(d), time(12), tz)
+            versions_used = {  # derived rows record the policy versions they came from
+                "thresholds_version_id": await _version_id(db, factory_id, "thresholds", now),
+                "shift_version_id": await _version_id(db, factory_id, "shift", noon),
+            }
+            async with SessionLocal() as own:  # its own session: a read request must not commit the caller's work
+                stmt = pg_insert(PerformanceDayRollup).values(
+                    day=d,
+                    down_after_min=down_min,
+                    windows_key=key,
+                    rows=[list(r) for r in rows],
+                    computed_at=now,
+                    **versions_used,
+                )
+                await own.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=["day", "down_after_min"],
+                        set_={"windows_key": key, "rows": stmt.excluded.rows, "computed_at": now, **versions_used},
+                    )
+                )
+                await own.commit()
+        else:
+            rows = [tuple(r) for r in row.rows]
+        out += [r for r in rows if r[0] in wanted]
+    return out
+
+
+async def invalidate_rollups(db: AsyncSession, event_time: datetime) -> None:
+    """Drop the stored shift days an event at `event_time` can change. Call when an event arrives late or is reviewed."""
+    if event_time >= utcnow() - ROLLUP_AGE:
+        return  # no stored day can contain it
+    day = (event_time - 2 * LOOKBACK).date().toordinal()  # a day of margin each way covers the time zone and the lookback
+    await db.execute(delete(PerformanceDayRollup).where(PerformanceDayRollup.day >= day))
 
 
 def _scope(user: User, line_id: int | None) -> set[int] | None:
@@ -254,14 +430,24 @@ def _percentile(value: float, values: list[float]) -> float:
     return round(sum(v < value for v in values) / (len(values) - 1) * 100, 1)
 
 
-async def compute(db: AsyncSession, user: User, days: int | None, group: str | None, line_id: int | None) -> dict[str, Any]:
+async def compute(
+    db: AsyncSession,
+    user: User,
+    days: int | None,
+    group: str | None,
+    line_id: int | None,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> dict[str, Any]:
+    """Per-worker figures for the last `days`, or for an exact [since, until) when the reports ask for one day."""
     factory = await _factory(db)
     pv = await _current_version(db, factory.id)
     policy = _policy_out(pv)
     weights: dict[str, int] = policy["weights"]
     days = days or int(policy["period_days"])
-    until = utcnow()
-    since = until - timedelta(days=days)
+    until = until or utcnow()
+    since = since or until - timedelta(days=days)
     op_id = int(group) if group and group.isdigit() else None
     prod = await _production(db, since, until, _scope(user, line_id), op_id)
 
@@ -281,7 +467,8 @@ async def compute(db: AsyncSession, user: User, days: int | None, group: str | N
         workers = {k: v for k, v in workers.items() if max(v["ops"], key=lambda o: o["earned"])["group"] == group}
 
     ids = list(workers)
-    windows = _work_windows(await policy_body(db, factory.id, "shift", DEFAULT_SHIFT), factory.timezone, since, until)
+    versions = await _shift_versions(db, factory.id)
+    windows = _work_windows(versions, factory.timezone, since, until)
     th = await policy_body(db, factory.id, "thresholds", DEFAULT_THRESHOLDS)
     day_of, day_min = [], defaultdict(float)
     for a, b in windows:
@@ -296,13 +483,9 @@ async def compute(db: AsyncSession, user: User, days: int | None, group: str | N
     if ids and windows:
         for wid, d in (await db.execute(_DAYS, params)).all():
             attended_days[wid].add(d)
-        seg_params = {
-            **params,
-            "now": until,
-            "lookback": since - LOOKBACK,
-            "down": timedelta(minutes=float(th["down_after_min"])),
-        }
-        for wid, d, etype, state, rejected, minutes in (await db.execute(_SEGMENTS, seg_params)).all():
+        down = float(th["down_after_min"])
+        rows_ = await _segment_rows(db, factory.id, versions, factory.timezone, windows, ids, since, until, down)
+        for wid, d, etype, state, rejected, minutes in rows_:
             if d not in attended_days[wid]:
                 continue  # only shift days the worker attended count towards scheduled/known minutes
             s, m = seg[wid], float(minutes or 0)
@@ -482,4 +665,4 @@ async def explain(
     )
 
 
-__all__ = ["compute", "router"]
+__all__ = ["compute", "invalidate_rollups", "router"]

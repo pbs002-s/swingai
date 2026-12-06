@@ -28,4 +28,22 @@ export function detect(detector: ObjectDetector, video: HTMLVideoElement, nowMs:
   });
 }
 
+/** What the lab page runs each tick; both models answer the same way. */
+export type LabDetector = { detect: (video: HTMLVideoElement, nowMs: number) => Promise<Box[]>; close: () => void };
+export type DetectorKind = "efficientdet" | "yolox";
+export const DETECTORS: Record<DetectorKind, { label: string; note: string }> = {
+  efficientdet: { label: "EfficientDet-Lite0 (fast, about 5 MB)", note: "about 5 MB" },
+  yolox: { label: "YOLOX-s (the edge box model, about 36 MB)", note: "about 36 MB" },
+};
+
+export async function loadLabDetector(kind: DetectorKind): Promise<LabDetector> {
+  if (kind === "yolox") {
+    const { loadYolox } = await import("./yolox");
+    const y = await loadYolox();
+    return { detect: (v) => y.detect(v), close: () => void y.close() };
+  }
+  const d = await loadDetector();
+  return { detect: async (v, t) => detect(d, v, t), close: () => d.close() };
+}
+
 export const best = (boxes: Box[], label: Box["label"]) => Math.max(0, ...boxes.filter((b) => b.label === label).map((b) => b.score));

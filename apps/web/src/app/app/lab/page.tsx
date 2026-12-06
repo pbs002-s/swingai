@@ -2,13 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ObjectDetector } from "@mediapipe/tasks-vision";
 import { ApiFailure, api, post } from "@/lib/api";
 import { PageHeader } from "@/components/app/ui";
 import { motion, newTracker, step } from "@/components/lab/activity";
 import type { Tracker } from "@/components/lab/activity";
-import { best, detect, loadDetector } from "@/components/lab/detector";
-import type { Box } from "@/components/lab/detector";
+import { DETECTORS, best, loadLabDetector } from "@/components/lab/detector";
+import type { Box, DetectorKind, LabDetector } from "@/components/lab/detector";
 import { ResultsPanel } from "@/components/lab/ResultsPanel";
 
 const TICK_MS = 200; // 5 frames per second, like the edge pipeline
@@ -16,6 +15,7 @@ const FRAME_WIDTH = 640;
 const JPEG_QUALITY = 0.6;
 const MOTION_W = 64;
 const MOTION_H = 36;
+const BLIPS_BEFORE_WARNING = 5; // about one second of failed sends: a server restart or a dropped request is not an outage
 
 type Status = "idle" | "starting" | "live";
 
@@ -38,7 +38,8 @@ export default function LabPage() {
   const overlay = useRef<HTMLCanvasElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const detector = useRef<ObjectDetector | null>(null);
+  const detector = useRef<LabDetector | null>(null);
+  const [model, setModel] = useState<DetectorKind>("efficientdet");
   const cameraId = useRef<number | null>(null);
   const [name, setName] = useState("Lab test camera");
   const [share, setShare] = useState(true);
@@ -65,20 +66,28 @@ export default function LabPage() {
     let prevGray: Uint8ClampedArray | null = null;
     let tr: Tracker | null = null;
     let sending = false;
+    let failures = 0;
+    let detecting = false; // YOLOX takes longer than one tick; skip ticks instead of queueing them
 
     timer.current = setInterval(() => {
       const v = video.current;
       if (!v || !v.videoWidth) return;
-      if (detector.current) {
-        const boxes = detect(detector.current, v, performance.now());
+      if (detector.current && !detecting) {
+        detecting = true;
         const sctx = small.getContext("2d", { willReadFrequently: true });
         sctx?.drawImage(v, 0, 0, MOTION_W, MOTION_H);
         const m = motion(prevGray, sctx?.getImageData(0, 0, MOTION_W, MOTION_H).data ?? new Uint8ClampedArray());
         prevGray = m.gray;
-        const t = performance.now() / 1000;
-        tr = step(tr ?? newTracker(t), { t, person: best(boxes, "person"), phone: best(boxes, "cell phone"), motion: m.score });
-        setTracker(tr);
-        drawBoxes(overlay.current, v, boxes);
+        detector.current
+          .detect(v, performance.now())
+          .then((boxes) => {
+            const t = performance.now() / 1000;
+            tr = step(tr ?? newTracker(t), { t, person: best(boxes, "person"), phone: best(boxes, "cell phone"), motion: m.score });
+            setTracker(tr);
+            drawBoxes(overlay.current, v, boxes);
+          })
+          .catch(() => setAnalysis("The detector stopped. Press Stop, then Start to try again."))
+          .finally(() => { detecting = false; });
       }
       if (id === null || sending) return;
       sending = true;
@@ -87,7 +96,19 @@ export default function LabPage() {
       shot.getContext("2d")?.drawImage(v, 0, 0, shot.width, shot.height);
       const jpeg = shot.toDataURL("image/jpeg", JPEG_QUALITY).split(",")[1];
       api(`/cameras/${id}/frame`, { method: "PUT", body: JSON.stringify({ jpeg }) })
-        .catch((e) => { if (e instanceof ApiFailure && e.status !== 0) setError(`Live view stopped: ${e.message}`); })
+        .then(() => {
+          if (failures > 0) setError(null); // frames flow again: clear the warning
+          failures = 0;
+        })
+        .catch((e) => {
+          failures += 1;
+          if (e instanceof ApiFailure && (e.status === 401 || e.status === 403)) {
+            stop();
+            setError("Your session ended or this account cannot send frames. Log in again and press Start.");
+          } else if (failures === BLIPS_BEFORE_WARNING) {
+            setError("The live view is interrupted. It will resume by itself when the server answers. The analysis here keeps running.");
+          }
+        })
         .finally(() => { sending = false; });
     }, TICK_MS);
   }
@@ -114,9 +135,9 @@ export default function LabPage() {
       return;
     }
     if (!detector.current) {
-      setAnalysis("Loading the detection model (about 5 MB, first time only)…");
+      setAnalysis(`Loading the detection model (${DETECTORS[model].note}, first time only)…`);
       try {
-        detector.current = await loadDetector();
+        detector.current = await loadLabDetector(model);
         setAnalysis("Analysing…");
       } catch {
         setAnalysis("The detection model could not load (needs internet the first time). Live view still works.");
@@ -145,6 +166,17 @@ export default function LabPage() {
             <label className="flex min-h-9 items-center gap-2 text-[14px]">
               <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} disabled={status !== "idle"} />
               Also show in Live cameras
+            </label>
+            <label className="grid gap-1 text-[14px]">
+              Detection model
+              <select
+                className="field min-h-9 px-2"
+                value={model}
+                onChange={(e) => { detector.current?.close(); detector.current = null; setModel(e.target.value as DetectorKind); }}
+                disabled={status !== "idle"}
+              >
+                {(Object.keys(DETECTORS) as DetectorKind[]).map((k) => <option key={k} value={k}>{DETECTORS[k].label}</option>)}
+              </select>
             </label>
           </div>
           <div className="relative aspect-video overflow-hidden rounded-xl border border-line bg-black">

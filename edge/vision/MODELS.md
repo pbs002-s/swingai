@@ -1,6 +1,7 @@
 # Vision models
 
-The edge code never downloads models. Put the files on the edge box and point the env vars at them.
+The edge code never downloads models. Run `python fetch_models.py` (from `edge/`) once to put the COCO demo models
+in `edge/models/` with checksums, or copy your own files there, then point the env vars at them.
 Only permissive licences: **Apache-2.0, MIT or BSD**. Do **not** use Ultralytics YOLO (v5/v8/v11, AGPL-3.0)
 weights or export code without a commercial licence (TRD §8).
 
@@ -15,6 +16,13 @@ weights or export code without a commercial licence (TRD §8).
 COCO already has `person` (class 0) and `cell phone` (class 67), so a COCO-pretrained YOLOX works for a
 demo. For production, fine-tune on factory frames (plan §7) with hard negatives: scissors, tape, ID cards,
 machine parts that look like phones.
+
+## Licence checks still open (not verified from the repos)
+
+- YOLOX code is Apache-2.0 (LICENSE read). The released COCO weights were trained on COCO; confirm the dataset terms
+  are acceptable before shipping them in a product. Fine-tuning on factory footage is the production path anyway.
+- MediaPipe Pose Landmarker: confirm the model card's licence and training-data terms before shipping.
+- Record the result of both checks here and in `THIRD_PARTY_LICENSES`.
 
 ## YOLOX → ONNX
 
