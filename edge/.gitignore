@@ -5,3 +5,7 @@ __pycache__/
 .ruff_cache/
 mosquitto/passwd
 .env
+
+# downloaded by fetch_models.py
+models/*.onnx
+models/*.task

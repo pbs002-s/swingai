@@ -1,0 +1,7 @@
+{
+  "format": "yolox",
+  "input_size": [640, 640],
+  "decoded": false,
+  "classes": {"0": "person", "67": "phone"},
+  "model_version": "yolox-s-coco-0.1.1rc0"
+}
